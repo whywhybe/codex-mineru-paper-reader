@@ -6,7 +6,7 @@
 
 - 接收本地 PDF 或直接 HTTPS PDF 链接。
 - 按文件内容与解析参数共享缓存，避免跨项目重复解析。
-- 保存任务状态，支持续查和结果完整性校验。
+- 保存任务状态，支持单次状态查询、原批次续查和结果完整性校验。
 - 为各项目维护独立文献索引，正文、结构化结果和图片保持不变。
 - 在 ZIP 原文哈希完全一致时清理重复 PDF，并支持按缓存 ID 离线恢复原文。
 - 为每次运行保存脱敏的结构化诊断日志，记录错误阶段、HTTP 状态和远端错误字段。
@@ -37,11 +37,31 @@ Windows 用户在自己的 PowerShell 窗口运行安装目录内的 `scripts/co
 python skill/scripts/reader.py "/path/to/paper.pdf" --project "/path/to/research-project" --title "Paper title"
 ```
 
-中文文献可加 `--language ch`，需要 OCR 时加 `--ocr`。返回 `pending` 后重复同一命令继续查询；有上传状态不确定等错误时先按操作说明恢复，不盲目重复提交。
+中文文献可加 `--language ch`，需要 OCR 时加 `--ocr`。
 
 没有本机配置时，默认缓存为用户主目录下的 `Documents/Codex/MinerU-Library`。可通过 `MINERU_CACHE_ROOT` 或 `--cache-root` 指定位置，也可在 `skill/config.json` 中配置 `cache_root`；该本机配置不纳入版本控制。优先级为命令行参数、环境变量、本机配置、默认目录。
 
 项目的 `literature/index.json` 保存缓存标识；阅读笔记和实际阅读范围保存到项目的 `literature/notes/`。不要直接修改原始缓存，删除项目也不应连带删除共享缓存。
+
+## 上传、轮询与续查
+
+上传返回 HTTP 200、201 或 204 后，MinerU 仍可能短暂返回 `waiting-file`。脚本从上传确认时起给出 **15 秒宽限期**，通常每 5 秒查询一次原批次。查询不会重置宽限期。进入 `pending`、`running` 或 `converting` 后，脚本继续正常轮询。
+
+`--wait` 控制本次轮询等待时间，默认 45 秒，包含上述宽限期。网络请求另有超时限制。`--wait 0` 只查询一次。
+
+| 运行结果 | 下一步 |
+|---|---|
+| `state=pending` | 用相同 PDF、解析参数和缓存根目录重复原命令即可续查。若本次等待先到期，`current_remote_state` 可能仍为 `waiting-file`。 |
+| `UPLOAD_RECONCILIATION_REQUIRED` | 宽限期过后仍在等文件，或缺少上传成功的确认。保留批次并核对上传情况，使用原命令加 `--recover` 续查。 |
+| `RECOVERY_BATCH_MISSING` | 找不到匹配的缓存记录。核对 PDF 内容、语言、OCR 设置和缓存根目录。若网址内容已改变，可使用经哈希核对的本地原文。 |
+
+`--recover` 只恢复已有任务，绝不创建新批次或重新上传。若需要查看状态，可以把下面的 `CACHE_ID` 替换为脚本返回的缓存标识，使用原来的缓存根目录。
+
+```sh
+python skill/scripts/reader.py --status CACHE_ID --cache-root "/path/to/cache"
+```
+
+有效批次只发一次 GET，不读取原 PDF，也不下载结果。查询成功时查看 `current_remote_state` 和 `last_successful_query_at`。查询失败时，`last_known_remote_state` 仅表示上次成功查询的结果。即使远端已完成，仍需运行原命令才能下载尚未保存的结果。
 
 ## 原文保留与离线恢复
 
@@ -67,7 +87,7 @@ python skill/scripts/reader.py --original <cache_id> --cache-root "/path/to/cach
 
 日志记录阶段、UTC 时间、耗时、状态变化、缓存/批次/尝试 ID、可用的 HTTP 状态和错误字段，以及输出清单。采用字段白名单和脱敏，不保存 Token、解密输出、请求头、签名 URL 或完整 API 响应。API 没有返回错误码时记录 `null`。
 
-- **本机凭据访问或 DPAPI 解密失败**：与 API 鉴权拒绝分开报告。检查执行用户上下文、权限和凭据访问条件。此次改进增强了诊断并使 PowerShell 错误可靠终止；没有修复所有沙盒身份下的 DPAPI 解密问题，也不自动提升执行权限。
+- **本机凭据访问或 DPAPI 解密失败**时，检查运行脚本的 Windows 用户及其权限。请在获准使用该凭据的用户环境中运行完整的 `reader.py`。不要单独执行内部脚本 `read-token.ps1`，其标准输出会传递明文 Token。本地解密失败无法证明 Token 已过期。
 - **API 鉴权拒绝**：实际 401/403 或相应 API 鉴权错误码才提示检查、更换凭据。
 - **限流、服务端错误或任务 failed**：保存观察到的状态和错误消息；重试成功不等于原始内部根因已确定。
 - **提交或上传状态不明**：保留现有任务；`--recover` 只查询已知批次，不自动重复 POST/PUT。没有批次 ID 时需人工核对。
@@ -100,7 +120,9 @@ Windows 配置脚本可准备到期前一天 09:00（Asia/Shanghai）的单次�
 python -m unittest discover -s skill/scripts -p "test_*.py"
 ```
 
-2026-10-02：47 项离线测试通过，技能格式校验通过，覆盖原文保留与恢复、错误分类、日志脱敏、不明状态恢复、失败尝试关联和 ZIP 证据保留。此前官方样例真实解析和跨项目缓存复用已通过；本次更新仅做离线验证，没有再次调用真实 API。
+本版通过 68 项离线测试和技能格式校验。测试覆盖上传确认、宽限期到期、短等待、禁止重复提交与上传、单次状态查询、原文恢复、日志脱敏及失败重试。
+
+一次真实接口测试使用单页合成文档，依次观察到 `waiting-file → pending → running → done`，全程只创建一个批次、上传一次。随后调整了短等待截止时的查询逻辑，并用模拟时钟及这次测试的状态序列和结果 ZIP 完成离线验证。
 
 普通对话、官方 PDF 技能和 ARS 的三条路径尚未全部完成端到端验证。页码映射和科学内容准确率未验证。DPAPI 凭据设置仅适用于 Windows；未声称其他操作系统已完成端到端验收。
 

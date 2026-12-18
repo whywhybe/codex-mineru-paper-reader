@@ -18,7 +18,11 @@ FIELDS = {'schema', 'time', 'run_id', 'event', 'stage', 'elapsed_ms', 'stage_ela
           'err_code', 'err_msg', 'data_id', 'file_name', 'exception_type',
           'credential_source', 'credential_exists', 'process_returncode', 'dpapi_error_type',
           'retry_from', 'previous_batch_id', 'previous_manifest_sha256', 'file', 'bytes',
-          'sha256', 'log', 'mode', 'output_count', 'request_sent', 'pid', 'diagnostics_incomplete'}
+          'sha256', 'log', 'mode', 'output_count', 'request_sent', 'pid', 'diagnostics_incomplete',
+          'credential_step', 'credential_helper', 'powershell_version', 'user_sid',
+          'credential_owner_matches_user', 'is_administrator', 'dpapi_hresult',
+          'query_status', 'query_attempted_at', 'api_request_attempted',
+          'current_remote_state', 'last_known_remote_state', 'last_successful_query_at'}
 
 class DiagnosticError(RuntimeError):
     def __init__(self, category, message, **details):
@@ -83,7 +87,9 @@ class Run:
                       stage_elapsed_ms=round((now-self.stage_started)*1000),
                       recover=self.recover, mode=self.mode, pid=os.getpid(), **self.ids)
         if self.m is not None:
-            values.update({k:self.m.get(k) for k in ('cache_id','batch_id','attempt_id','state','remote_state')})
+            values.update({k:self.m.get(k) for k in ('cache_id','batch_id','attempt_id','state')})
+            values.update(last_known_remote_state=self.m.get('remote_state'),
+                          last_successful_query_at=self.m.get('remote_state_observed_at'))
         values.update(fields)
         safe = clean(values, self.secrets)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -111,6 +117,7 @@ class Run:
             message, details = 'Operation failed; raw exception text suppressed', {}
         details = dict(details)
         details.setdefault('http_status', self.http_status)
+        details.update(getattr(exc, 'query_details', {}))
         try:
             self.failure = self.emit('error', category=category, message=message,
                                      exception_type=type(exc).__name__, **details)
@@ -142,6 +149,11 @@ class Run:
             yield
         except Exception as exc:
             primary = exc
+            query = manifest.get('last_query', {})
+            if query.get('run_id') == self.run_id:
+                if query.get('status') == 'started':
+                    query['status'] = 'failed'
+                exc.query_details = query_summary(manifest)
             manifest['last_error'] = self.fail(exc)
             raise
         finally:
@@ -195,3 +207,15 @@ def logged(mode):
                 run.secrets.clear()
         return wrapped
     return decorate
+
+
+def query_summary(manifest, run_id=None):
+    query = manifest.get('last_query', {})
+    if run_id is not None and query.get('run_id') != run_id:
+        query = {}
+    return {'query_status': query.get('status', 'not_attempted'),
+            'query_attempted_at': query.get('attempted_at'),
+            'api_request_attempted': query.get('api_request_attempted', False),
+            'current_remote_state': query.get('remote_state') if query.get('status') == 'succeeded' else None,
+            'last_known_remote_state': manifest.get('remote_state'),
+            'last_successful_query_at': manifest.get('remote_state_observed_at')}

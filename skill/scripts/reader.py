@@ -1,6 +1,7 @@
 """MinerU precision-only PDF ingestion. Python 3.10+, requests."""
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -18,6 +19,10 @@ import diagnostics as diag
 from diagnostics import DiagnosticError
 
 API = 'https://mineru.net/api/v4'
+WAITING_FILE_GRACE_SECONDS = 15
+POLL_INTERVAL_SECONDS = 5
+
+
 class TokenRejected(DiagnosticError):
     def __init__(self, message, **details):
         super().__init__('API_AUTH_REJECTED', message, **details)
@@ -28,6 +33,33 @@ TOKEN_HELP = ('MINERU_TOKEN_REJECTED: token expired, invalid, or authorization d
 CONFIG = Path(__file__).resolve().parents[1] / 'config.json'
 DEFAULT_ROOT = (json.loads(CONFIG.read_text(encoding='utf-8'))['cache_root'] if CONFIG.exists()
                 else str(Path.home() / 'Documents' / 'Codex' / 'MinerU-Library'))
+
+def credential_context(stderr):
+    """Accept only typed metadata from our helper, never raw stderr or secret output."""
+    safe = {}
+    for line in (stderr or '').splitlines():
+        if not line.startswith('MINERU_CREDENTIAL_CONTEXT:'):
+            continue
+        try:
+            obj = json.loads(line.split(':', 1)[1])
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        for key in ('is_administrator', 'credential_owner_matches_user'):
+            if type(obj.get(key)) is bool:
+                safe[key] = obj[key]
+        if type(obj.get('dpapi_hresult')) is int:
+            safe['dpapi_hresult'] = obj['dpapi_hresult']
+        for key, pattern in (('user_sid', r'S-\d+(?:-\d+){1,15}'),
+                             ('powershell_version', r'\d+(?:\.\d+){1,3}'),
+                             ('dpapi_error_type', r'[A-Za-z]{1,80}Exception')):
+            if isinstance(obj.get(key), str) and re.fullmatch(pattern, obj[key]):
+                safe[key] = obj[key]
+        if obj.get('credential_step') in ('context', 'read', 'decrypt', 'marshal', 'available'):
+            safe['credential_step'] = obj['credential_step']
+    return safe
+
 
 def get_token():
     token = os.environ.get('MINERU_API_TOKEN', '').strip()
@@ -42,14 +74,23 @@ def get_token():
     diag.event('credential_check', credential_source='dpapi', credential_exists=exists)
     if not exists:
         return ''
-    command = "$ErrorActionPreference='Stop'; $s = Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'CodexMinerU/token.dpapi') | ConvertTo-SecureString; $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($p) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p) }"
+    executable = shutil.which('pwsh') or shutil.which('powershell') or 'powershell'
+    helper = Path(__file__).with_name('read-token.ps1')
     try:
-        result = subprocess.run([shutil.which('pwsh') or 'powershell', '-NoProfile', '-NonInteractive', '-Command', command], capture_output=True, text=True, timeout=20)
+        result = subprocess.run([executable, '-NoProfile', '-NonInteractive', '-File', str(helper)], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
         raise DiagnosticError('LOCAL_CREDENTIAL_ACCESS', 'Local credential helper could not execute; API not called', credential_source='dpapi', request_sent=False) from None
+    context = credential_context(result.stderr)
+    context['credential_helper'] = Path(executable).name
+    diag.event('credential_context', **context)
     if result.returncode or not result.stdout.strip():
-        error_type = 'CryptographicException' if 'CryptographicException' in (result.stderr or '') else 'unspecified'
-        raise DiagnosticError('LOCAL_CREDENTIAL_DECRYPTION', 'Could not decrypt local MinerU credential; check execution context, not API token expiry', credential_source='dpapi', process_returncode=result.returncode, dpapi_error_type=error_type, request_sent=False)
+        # Older helpers may expose only the exception class. Never retain their stderr.
+        context.setdefault('dpapi_error_type', 'CryptographicException' if 'CryptographicException' in (result.stderr or '') else 'unspecified')
+        access_error = (context.get('credential_step') in ('context', 'read')
+                        or context['dpapi_error_type'] in ('CommandNotFoundException', 'FileNotFoundException', 'UnauthorizedAccessException')
+                        or (not context.get('credential_step') and context['dpapi_error_type'] == 'unspecified'))
+        category = 'LOCAL_CREDENTIAL_ACCESS' if access_error else 'LOCAL_CREDENTIAL_DECRYPTION'
+        raise DiagnosticError(category, 'Local credential unavailable; use the approved credential-owning execution context, not Token rotation. No API request was made.', credential_source='dpapi', process_returncode=result.returncode, request_sent=False, **context)
     token = result.stdout.strip()
     diag.remember_secret(token)
     diag.event('credential_available', credential_source='dpapi')
@@ -316,6 +357,123 @@ def valid_key(key):
         raise DiagnosticError('CACHE_ID_INVALID', 'Invalid cache ID')
 
 
+def begin_query(folder, m):
+    run = diag.CURRENT.get()
+    m['last_query'] = {'run_id': run.run_id, 'attempted_at': datetime.now(timezone.utc).isoformat(),
+                       'status': 'started', 'api_request_attempted': False}
+    save(folder / 'manifest.json', m)
+    run.emit('query_started', **diag.query_summary(m))
+
+
+def poll_batch(folder, m, token):
+    """One GET; timestamp only a validated matching result, never a cached state."""
+    batch = m.get('batch_id')
+    if not isinstance(batch, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', batch):
+        raise DiagnosticError('CACHE_STATE_INVALID', 'Valid saved batch ID required; no request made', request_sent=False)
+    run = diag.CURRENT.get()
+    run.stage('poll')
+    m['last_query']['api_request_attempted'] = True
+    save(folder / 'manifest.json', m)
+    data = api('GET', '/extract-results/batch/' + batch, token)
+    rows = data.get('extract_result')
+    if not isinstance(rows, list) or not rows or any(not isinstance(r, dict) for r in rows):
+        raise DiagnosticError('API_RESPONSE_INVALID', 'Task result list missing or invalid')
+    row = next((r for r in rows if r.get('data_id') == m['cache_id']), None)
+    if row is None and len(rows) == 1 and not rows[0].get('data_id'):
+        row = rows[0]
+    if row is None:
+        raise DiagnosticError('API_RESPONSE_INVALID', 'No matching task result')
+    state = row.get('state')
+    if state not in ('waiting-file', 'pending', 'running', 'converting', 'done', 'failed'):
+        raise DiagnosticError('API_RESPONSE_INVALID', 'Unknown remote task state')
+    observed_at = datetime.now(timezone.utc).isoformat()
+    m['remote_state_observed_at'] = observed_at
+    m['last_query'].update(status='succeeded', remote_state=state, observed_at=observed_at, http_status=200)
+    if state == 'failed':
+        m['remote_error'] = diag.clean({k:row.get(k) for k in ('err_code','err_msg','data_id','file_name')}, run.secrets)
+    change_state(folder, m, remote=state)
+    run.emit('query_succeeded', http_status=200, **diag.query_summary(m))
+    return row
+
+
+def upload_grace_deadline(m):
+    """Carry the original PUT acknowledgement across runs without restarting its grace."""
+    acknowledged = m.get('upload_acknowledged_at')
+    if m['state'] != 'submitted' or type(acknowledged) not in (int, float):
+        return None
+    age = time.time() - acknowledged
+    if not 0 <= age < WAITING_FILE_GRACE_SECONDS:
+        return None
+    return time.monotonic() + (WAITING_FILE_GRACE_SECONDS - age)
+
+
+def poll_until_ready(folder, m, token, wait):
+    """Poll the saved batch only. Return None when the caller's wait budget expires."""
+    run = diag.CURRENT.get()
+    end = time.monotonic() + wait
+    grace_end = upload_grace_deadline(m)
+    while True:
+        query = m.get('last_query', {})
+        if query.get('status') != 'started' or query.get('run_id') != run.run_id:
+            begin_query(folder, m)
+        row = poll_batch(folder, m, token)
+        state = row['state']
+        if state == 'done':
+            return row
+        if state == 'failed':
+            change_state(folder, m, 'failed')
+            raise DiagnosticError('TASK_FAILED', 'MinerU task failed. Remote error saved, internal root cause unknown',
+                                  **m['remote_error'])
+
+        now = time.monotonic()
+        next_poll = min(end, now + POLL_INTERVAL_SECONDS)
+        if state == 'waiting-file':
+            # Storage may acknowledge PUT before the batch API observes the file.
+            if grace_end is None or now >= grace_end:
+                change_state(folder, m, 'waiting-file')
+                raise DiagnosticError('UPLOAD_RECONCILIATION_REQUIRED',
+                                      'Batch still awaits the file. Reconcile the saved upload without repeating PUT.')
+            run.emit('waiting_file_grace', remote_state=state)
+            next_poll = min(next_poll, grace_end)
+        elif m['state'] != 'submitted':
+            change_state(folder, m, 'submitted')
+        if now >= end:
+            break
+        time.sleep(max(0, next_poll - time.monotonic()))
+        # A short wait can end before the upload grace. Don't start another
+        # potentially slow GET at that cutoff. Keep the final poll at grace_end.
+        if state == 'waiting-file' and end < grace_end and time.monotonic() >= end:
+            break
+    run.emit('poll_wait_expired', status='pending')
+    return None
+
+
+@diag.logged('status')
+def query_status(root, key):
+    """Query an existing batch without reading a PDF, submitting, uploading or downloading."""
+    valid_key(key)
+    root = Path(root).resolve()
+    folder = cache_path(root, 'documents/' + key)
+    run = diag.CURRENT.get()
+    run.identify(key)
+    with lock(root / 'locks' / (key + '.lock')):
+        m = read(folder / 'manifest.json')
+        if m.get('cache_id') != key or not isinstance(m.get('batch_id'), str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', m['batch_id']):
+            raise DiagnosticError('CACHE_STATE_INVALID', 'Matching cache and saved batch ID required; no request made', request_sent=False)
+        with run.bound(folder, m, save):
+            begin_query(folder, m)
+            run.stage('credential')
+            token = get_token()
+            if not token:
+                raise DiagnosticError('LOCAL_TOKEN_MISSING', 'Local Token not configured; no API request made', request_sent=False)
+            row = poll_batch(folder, m, token)
+            result = {'state': 'queried', 'cache_id': key, 'batch_id': m['batch_id'],
+                      'local_state': m['state'], **diag.query_summary(m)}
+            if row['state'] == 'failed':
+                result['remote_error'] = m['remote_error']
+            return result
+
+
 @diag.logged('archive_failed')
 def archive_failed(root, key):
     valid_key(key)
@@ -388,6 +546,7 @@ def finish_result(folder, m, row, args, run):
 @diag.logged('ingest')
 def ingest(args):
     run = diag.CURRENT.get()
+    recover = getattr(args, 'recover', False)
     root = Path(args.cache_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     run.stage('source')
@@ -411,7 +570,6 @@ def ingest(args):
         run.identify(key)
         folder = root / 'documents' / key
         with lock(root / 'locks' / (key + '.lock')):
-            folder.mkdir(parents=True, exist_ok=True)
             manifest = folder / 'manifest.json'
             retry_from = getattr(args, 'retry_from', None)
             if manifest.exists():
@@ -421,8 +579,12 @@ def ingest(args):
                 if retry_from and m.get('previous_attempt', {}).get('archive') != 'failed/' + retry_from:
                     raise DiagnosticError('RETRY_BLOCKED', 'Active cache belongs to a different attempt; preserve it first')
             else:
-                if any(folder.iterdir()):
+                if folder.exists() and any(folder.iterdir()):
                     raise DiagnosticError('ORPHAN_CACHE', 'Cache directory has files but no manifest; preserve and inspect it before submitting')
+                if recover:
+                    raise DiagnosticError('RECOVERY_BATCH_MISSING',
+                                          'No saved batch for this PDF and parameters. Check the input and cache root.',
+                                          request_sent=False)
                 previous = retry_link(root, retry_from, key, params) if retry_from else None
                 # A manually archived failure must also be linked before a new POST.
                 if previous is None and (root / 'failed').exists():
@@ -430,6 +592,7 @@ def ingest(args):
                         old_manifest = read(old)
                         if old_manifest.get('cache_id') == key and old_manifest.get('state') == 'failed':
                             raise DiagnosticError('RETRY_LINK_REQUIRED', 'Archived failure exists; specify --retry-from to link the new attempt')
+                folder.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, folder / 'source.pdf')
                 m = {'schema':1, 'cache_id':key, 'sha256':sha, 'parameters':params,
                      'source':provenance, 'created_at':time.time(), 'state':'prepared', 'attempt_id':run.run_id}
@@ -455,10 +618,12 @@ def ingest(args):
                         raise DiagnosticError('TASK_PREVIOUSLY_FAILED', 'Previous MinerU task failed; archive it before an explicitly linked retry')
                     if m['state'] not in ('prepared','submission_unknown','upload_unknown','waiting-file','submitted'):
                         raise DiagnosticError('CACHE_STATE_INVALID', 'Unknown cache state; no task submitted')
-                    if m['state'] != 'prepared' and not m.get('batch_id'):
-                        raise DiagnosticError('AMBIGUOUS_SUBMISSION', 'Submission state has no batch ID; reconcile manually, no automatic POST')
-                    if m['state'] in ('submission_unknown','upload_unknown','waiting-file') and not getattr(args, 'recover', False):
+                    if (recover or m['state'] != 'prepared') and not m.get('batch_id'):
+                        raise DiagnosticError('AMBIGUOUS_SUBMISSION', 'Submission state has no batch ID. Reconcile manually without repeating POST.', request_sent=False)
+                    if m['state'] in ('submission_unknown','upload_unknown','waiting-file') and not recover:
                         raise DiagnosticError('AMBIGUOUS_SUBMISSION', 'Use --recover to query the saved batch; no automatic duplicate upload')
+                    if m.get('batch_id'):
+                        begin_query(folder, m)
                     run.stage('credential')
                     token = get_token()
                     if not token:
@@ -488,45 +653,20 @@ def ingest(args):
                             run.emit('http_response', http_status=r.status_code)
                             if r.status_code not in (200,201,204):
                                 raise DiagnosticError('UPLOAD_FAILED', 'Upload HTTP error; reconcile saved batch before retry', http_status=r.status_code)
+                        m['upload_acknowledged_at'] = time.time()
                         change_state(folder, m, 'submitted')
                     else:
-                        run.emit('batch_resumed', recover=getattr(args, 'recover', False))
-                    end = time.monotonic() + args.wait
-                    while True:
-                        run.stage('poll')
-                        data = api('GET', '/extract-results/batch/' + m['batch_id'], token)
-                        rows = data.get('extract_result')
-                        if not isinstance(rows, list) or not rows or any(not isinstance(r,dict) for r in rows):
-                            raise DiagnosticError('API_RESPONSE_INVALID', 'Task result list missing or invalid')
-                        row = next((r for r in rows if r.get('data_id') == key), None)
-                        if row is None and len(rows)==1 and not rows[0].get('data_id'):
-                            row = rows[0]
-                        if row is None:
-                            raise DiagnosticError('API_RESPONSE_INVALID', 'No matching task result')
-                        state = row.get('state')
-                        if state not in ('waiting-file','pending','running','converting','done','failed'):
-                            raise DiagnosticError('API_RESPONSE_INVALID', 'Unknown remote task state')
-                        change_state(folder, m, remote=state)
-                        if state == 'failed':
-                            details = {k:row.get(k) for k in ('err_code','err_msg','data_id','file_name')}
-                            m['remote_error'] = diag.clean(details, run.secrets)
-                            change_state(folder, m, 'failed')
-                            raise DiagnosticError('TASK_FAILED', 'MinerU task failed; remote error saved, internal root cause unknown', **details)
-                        if state == 'waiting-file':
-                            change_state(folder, m, 'waiting-file')
-                            raise DiagnosticError('UPLOAD_RECONCILIATION_REQUIRED', 'Batch is waiting for a file; reconcile upload manually, no automatic PUT')
-                        if state == 'done':
-                            finish_result(folder, m, row, args, run)
-                            break
-                        change_state(folder, m, 'submitted')
-                        if time.monotonic() >= end:
-                            run.emit('poll_wait_expired', status='pending')
-                            return {'state':'pending','cache_id':key,'batch_id':m['batch_id'],'resume':'Repeat the same command'}
-                        time.sleep(min(5,max(0,end-time.monotonic())))
+                        run.emit('batch_resumed', recover=recover)
+                    row = poll_until_ready(folder, m, token, args.wait)
+                    if row is None:
+                        return {'state':'pending','cache_id':key,'batch_id':m['batch_id'],
+                                'resume':'Repeat the same command', **diag.query_summary(m)}
+                    finish_result(folder, m, row, args, run)
                 run.stage('project_index')
                 link_project(args.project, key, args.title)
                 run.stage('original')
                 return {'state':'done','cache_id':key,'batch_id':m.get('batch_id'),'directory':str(folder),
+                        **diag.query_summary(m, run.run_id),
                         'original_pdf':original_pdf(folder,m),
                         'markdown':[str(folder/p) for p in m['markdown']],
                         'structured_json':[str(folder/p) for p in m['structured_json']],
@@ -537,6 +677,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('source', nargs='?', help='Local PDF or direct HTTPS PDF URL')
     p.add_argument('--original', metavar='CACHE_ID', help='Locate/recover the parsed original offline by cache ID')
+    p.add_argument('--status', metavar='CACHE_ID', help='GET-only query of a saved batch; no PDF read, upload or result download')
     p.add_argument('--archive-failed', metavar='CACHE_ID', help='Archive a confirmed failed cache offline, preserving all evidence')
     p.add_argument('--retry-from', metavar='ARCHIVE_NAME', help='Explicitly link a new submission to an archived failed attempt')
     p.add_argument('--redownload-result', action='store_true', help='Preserve an old ZIP before downloading again; never resubmit the task')
@@ -544,20 +685,22 @@ def main():
     p.add_argument('--title', default='')
     p.add_argument('--language', default='en')
     p.add_argument('--ocr', action='store_true')
-    p.add_argument('--recover', action='store_true', help='Query an existing uncertain batch without re-uploading')
-    p.add_argument('--wait', type=int, default=45)
+    p.add_argument('--recover', action='store_true', help='Resume only a saved batch. Never submit or upload.')
+    p.add_argument('--wait', type=int, default=45, metavar='SECONDS',
+                   help='Polling budget (default 45). Use 0 for one poll. After a confirmed upload, '
+                        f'allow up to {WAITING_FILE_GRACE_SECONDS}s for waiting-file within this budget.')
     p.add_argument('--cache-root', default=os.environ.get('MINERU_CACHE_ROOT', str(DEFAULT_ROOT)))
     args = p.parse_args()
-    if sum(bool(v) for v in (args.source,args.original,args.archive_failed)) != 1:
-        p.error('Provide one PDF source, --original CACHE_ID or --archive-failed CACHE_ID')
+    if sum(bool(v) for v in (args.source,args.original,args.archive_failed,args.status)) != 1:
+        p.error('Provide one PDF source, --status CACHE_ID, --original CACHE_ID or --archive-failed CACHE_ID')
     if (args.retry_from or args.redownload_result) and not args.source:
         p.error('Retry options require a PDF source')
     try:
-        result = archive_failed(args.cache_root,args.archive_failed) if args.archive_failed else resolve_original(args.cache_root,args.original) if args.original else ingest(args)
+        result = query_status(args.cache_root,args.status) if args.status else archive_failed(args.cache_root,args.archive_failed) if args.archive_failed else resolve_original(args.cache_root,args.original) if args.original else ingest(args)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as e:
         details = getattr(e, 'safe_details', {'category':'LOCAL_OPERATION_FAILED','message':'Operation failed; raw exception text suppressed'})
-        print(json.dumps({'state':'error', 'error':details, 'diagnostic_log':getattr(e,'diagnostic_log',None)}, ensure_ascii=False))
+        print(json.dumps({'state':'error', 'error':details, 'diagnostic_log':getattr(e,'diagnostic_log',None), **getattr(e, 'query_details', {})}, ensure_ascii=False))
         sys.exit(1)
 
 if __name__ == '__main__':

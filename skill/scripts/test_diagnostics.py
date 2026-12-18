@@ -25,6 +25,27 @@ class Response:
     def __enter__(self): return self
     def __exit__(self, *args): pass
 
+
+class PollClock:
+    """Advance only the reader's clock. Each invocation can have a new monotonic origin."""
+    def __init__(self, wall=1_800_000_000):
+        self.wall = wall
+        self.elapsed = 0
+        self.sleeps = []
+
+    def time(self):
+        return self.wall + self.elapsed
+
+    def monotonic(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        if not 0 < seconds <= 5:
+            raise AssertionError(f'Unexpected poll delay: {seconds}')
+        self.sleeps.append(seconds)
+        self.elapsed += seconds
+
+
 class DiagnosticTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -102,6 +123,142 @@ class DiagnosticTests(unittest.TestCase):
                 with self.assertRaises(diag.DiagnosticError):reader.ingest(self.args)
         self.assert_category('LOCAL_CREDENTIAL_ACCESS'); self.assert_clean()
 
+    def test_structured_credential_context_is_typed_and_allowlisted(self):
+        payload = {'user_sid':'S-1-5-21-1006', 'credential_owner_matches_user':False,
+                   'is_administrator':False, 'powershell_version':'7.6.5',
+                   'credential_step':'decrypt', 'dpapi_error_type':'CryptographicException',
+                   'dpapi_hresult':-2146893813, 'token':TOKEN, 'message':SIGNED}
+        stderr = 'raw '+TOKEN+'\nMINERU_CREDENTIAL_CONTEXT:'+json.dumps(payload)
+        parsed = reader.credential_context(stderr)
+        self.assertEqual(parsed['dpapi_hresult'], -2146893813)
+        self.assertNotIn('token', parsed); self.assertNotIn('message', parsed)
+        payload.update(user_sid=TOKEN, powershell_version=SIGNED, is_administrator='true')
+        parsed = reader.credential_context('MINERU_CREDENTIAL_CONTEXT:'+json.dumps(payload))
+        self.assertNotIn('user_sid', parsed); self.assertNotIn('powershell_version', parsed)
+        self.assertNotIn('is_administrator', parsed)
+
+    def test_helper_command_failure_is_access_not_dpapi(self):
+        with patch.dict(reader.os.environ,{'MINERU_API_TOKEN':'','LOCALAPPDATA':str(self.base)}):
+            cred=self.base/'CodexMinerU/token.dpapi'; cred.parent.mkdir(); cred.write_text('encrypted')
+            process=Mock(returncode=1, stdout=TOKEN, stderr='MINERU_CREDENTIAL_CONTEXT:'+json.dumps({
+                'credential_step':'decrypt', 'dpapi_error_type':'CommandNotFoundException'}))
+            with patch.object(reader.subprocess,'run',return_value=process):
+                with self.assertRaises(diag.DiagnosticError): reader.ingest(self.args)
+        self.assert_category('LOCAL_CREDENTIAL_ACCESS'); self.assert_clean()
+
+    def pending_cache(self):
+        req, upload = self.request([self.post(), self.poll('pending')])
+        result = reader.ingest(self.args)
+        req.reset_mock(); upload.reset_mock()
+        return result['cache_id'], req, upload
+
+    def test_helper_unstructured_start_failure_is_not_claimed_as_decryption(self):
+        with patch.dict(reader.os.environ,{'MINERU_API_TOKEN':'','LOCALAPPDATA':str(self.base)}):
+            cred=self.base/'CodexMinerU/token.dpapi'; cred.parent.mkdir(); cred.write_text('encrypted')
+            with patch.object(reader.subprocess,'run',return_value=Mock(returncode=1, stdout='', stderr='startup failure '+TOKEN)):
+                with self.assertRaises(diag.DiagnosticError): reader.ingest(self.args)
+        self.assert_category('LOCAL_CREDENTIAL_ACCESS'); self.assert_clean()
+
+    def test_status_credential_failure_never_relabels_old_pending_as_current(self):
+        key, req, upload = self.pending_cache()
+        previous = self.manifest()['remote_state_observed_at']
+        with patch.object(reader, 'get_token', side_effect=diag.DiagnosticError(
+                'LOCAL_CREDENTIAL_DECRYPTION', 'local failure', request_sent=False)):
+            with self.assertRaises(diag.DiagnosticError) as caught:
+                reader.query_status(self.args.cache_root, key)
+        summary = caught.exception.query_details
+        self.assertEqual(summary['query_status'], 'failed')
+        self.assertIsNone(summary['current_remote_state'])
+        self.assertEqual(summary['last_known_remote_state'], 'pending')
+        self.assertEqual(summary['last_successful_query_at'], previous)
+        self.assertFalse(summary['api_request_attempted'])
+        self.assertEqual(self.manifest()['remote_state_observed_at'], previous)
+        self.assertNotIn('remote_state', self.manifest()['last_error'])
+        req.assert_not_called(); upload.assert_not_called(); self.assert_clean()
+
+    def test_status_http_error_preserves_observation(self):
+        key, req, upload = self.pending_cache()
+        previous = self.manifest()['remote_state_observed_at']
+        req.side_effect = [Response(503)]
+        with self.assertRaises(diag.DiagnosticError) as caught:
+            reader.query_status(self.args.cache_root, key)
+        self.assertTrue(caught.exception.query_details['api_request_attempted'])
+        self.assertIsNone(caught.exception.query_details['current_remote_state'])
+        self.assertEqual(self.manifest()['remote_state_observed_at'], previous)
+        self.assertEqual(req.call_args.args[0], 'GET'); upload.assert_not_called()
+
+    def test_status_done_is_get_only_and_preserves_local_files(self):
+        key, req, upload = self.pending_cache()
+        before = (self.folder()/'source.pdf').read_bytes()
+        req.side_effect = [self.poll('done')]
+        with patch.object(reader, 'download') as download:
+            result = reader.query_status(self.args.cache_root, key)
+            download.assert_not_called()
+        self.assertEqual(result['query_status'], 'succeeded')
+        self.assertEqual(result['current_remote_state'], 'done')
+        self.assertEqual(result['local_state'], 'submitted')
+        self.assertEqual((self.folder()/'source.pdf').read_bytes(), before)
+        self.assertFalse((self.folder()/'result.zip').exists())
+        self.assertEqual(req.call_count, 1); self.assertEqual(req.call_args.args[0], 'GET')
+        upload.assert_not_called(); self.assert_clean()
+
+    def test_status_legacy_missing_time_is_unknown_on_local_failure(self):
+        key, req, upload = self.pending_cache()
+        m = self.manifest(); m.pop('remote_state_observed_at'); m.pop('last_query')
+        reader.save(self.folder()/'manifest.json', m)
+        with patch.object(reader, 'get_token', return_value=''):
+            with self.assertRaises(diag.DiagnosticError) as caught:
+                reader.query_status(self.args.cache_root, key)
+        self.assertIsNone(caught.exception.query_details['last_successful_query_at'])
+        req.assert_not_called(); upload.assert_not_called()
+
+    def test_status_unknown_upload_or_failed_never_posts_or_puts(self):
+        key, req, upload = self.pending_cache()
+        for state in ('submission_unknown','upload_unknown','waiting-file','failed'):
+            m = self.manifest(); m['state'] = state
+            reader.save(self.folder()/'manifest.json', m)
+            req.side_effect = [self.poll('failed', err_msg='parsing failed', err_code='E_TEST')]
+            result = reader.query_status(self.args.cache_root, key)
+            self.assertEqual(result['remote_error']['err_code'], 'E_TEST')
+            self.assertEqual(result['query_status'], 'succeeded')
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['GET']*4)
+        upload.assert_not_called(); self.assert_clean()
+
+    def test_status_without_batch_cannot_submit(self):
+        key, req, upload = self.pending_cache()
+        m = self.manifest(); m.pop('batch_id'); m['state'] = 'submission_unknown'
+        reader.save(self.folder()/'manifest.json', m)
+        with patch.object(reader, 'get_token') as token:
+            with self.assertRaises(diag.DiagnosticError): reader.query_status(self.args.cache_root, key)
+            token.assert_not_called()
+        req.assert_not_called(); upload.assert_not_called()
+
+    def test_status_malformed_response_is_not_a_fresh_observation(self):
+        key, req, upload = self.pending_cache()
+        previous = self.manifest()['remote_state_observed_at']
+        attempted = self.manifest()['last_query']['attempted_at']
+        req.side_effect = [self.poll('done', data_id='different-cache')]
+        with self.assertRaises(diag.DiagnosticError) as caught:
+            reader.query_status(self.args.cache_root, key)
+        self.assertEqual(caught.exception.query_details['query_status'], 'failed')
+        self.assertIsNone(caught.exception.query_details['current_remote_state'])
+        self.assertEqual(self.manifest()['remote_state_observed_at'], previous)
+        self.assertEqual(self.manifest()['last_query']['status'], 'failed')
+        self.assertNotEqual(self.manifest()['last_query']['attempted_at'], attempted)
+        self.assertTrue(self.manifest()['last_query']['api_request_attempted'])
+
+    def test_completed_cache_reports_no_new_query(self):
+        req, _ = self.request([self.post(), self.poll('done')])
+        result = reader.ingest(self.args)
+        self.assertEqual(result['query_status'], 'succeeded')
+        req.reset_mock()
+        result = reader.ingest(self.args)
+        self.assertEqual(result['state'], 'done')
+        self.assertEqual(result['query_status'], 'not_attempted')
+        self.assertIsNone(result['current_remote_state'])
+        self.assertEqual(result['last_known_remote_state'], 'done')
+        req.assert_not_called()
+
     def test_post_auth_rejection_is_retryable_prepared(self):
         self.request([Response(401)])
         with self.assertRaises(reader.TokenRejected):reader.ingest(self.args)
@@ -150,15 +307,199 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in req.call_args_list],['POST','GET'])
         self.assertEqual(self.manifest()['state'],'submitted'); self.assert_clean()
 
-    def test_waiting_file_requires_manual_reconciliation(self):
-        req,upload=self.request([self.post(),self.poll('waiting-file'),self.poll('waiting-file')])
-        with self.assertRaises(diag.DiagnosticError):reader.ingest(self.args)
+    def test_acknowledged_waiting_file_completes_without_resubmission(self):
+        states = ['waiting-file', 'waiting-file', 'pending', 'running', 'converting', 'done']
+        req, upload = self.request([self.post(), *(self.poll(s) for s in states)])
+        self.args.wait = 45
+        clock = PollClock()
+        with patch.object(reader, 'time', clock):
+            result = reader.ingest(self.args)
+        self.assertEqual(result['state'], 'done')
+        self.assertEqual(result['current_remote_state'], 'done')
+        self.assertEqual(clock.sleeps, [5] * 5)
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['POST'] + ['GET'] * 6)
+        self.assertTrue(all(c.args[1].endswith('/batch/batch-1') for c in req.call_args_list[1:]))
+        upload.assert_called_once()
+        reader.requests.get.assert_called_once()
+        self.assertNotIn('last_error', self.manifest())
+        self.assertEqual([e['current_remote_state'] for e in self.events()
+                          if e['event'] == 'query_succeeded'], states)
+        self.assertEqual(sum(e['event'] == 'waiting_file_grace' for e in self.events()), 2)
+        self.assert_clean()
+
+    def test_zero_wait_returns_pending_and_plain_command_resumes(self):
+        req, upload = self.request([self.post(), self.poll('waiting-file'), self.poll()],
+                                   put=Response(204))
+        clock = PollClock()
+        with patch.object(reader, 'time', clock):
+            result = reader.ingest(self.args)
+            self.assertEqual(result['state'], 'pending')
+            self.assertEqual(result['current_remote_state'], 'waiting-file')
+            self.assertEqual(result['query_status'], 'succeeded')
+            self.assertEqual(self.manifest()['state'], 'submitted')
+            self.assertEqual(self.manifest()['upload_acknowledged_at'], clock.time())
+            self.assertNotIn('last_error', self.manifest())
+            self.assertEqual(req.call_count, 2)
+            self.assertEqual(reader.ingest(self.args)['state'], 'done')
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['POST', 'GET', 'GET'])
+        upload.assert_called_once()
+
+    def test_short_wait_and_resume_do_not_restart_grace(self):
+        req, upload = self.request([self.post()] + [self.poll('waiting-file')] * 4 + [self.poll()],
+                                   put=Response(201))
+        self.args.wait = 2
+        first = PollClock()
+        with patch.object(reader, 'time', first):
+            result = reader.ingest(self.args)
+        self.assertEqual(result['state'], 'pending')
+        self.assertEqual(first.sleeps, [2])
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['POST', 'GET'])
+        self.args.wait = 45
+        self.args.recover = True
+        resumed = PollClock(first.wall + reader.WAITING_FILE_GRACE_SECONDS - 1)
+        with patch.object(reader, 'time', resumed):
+            with self.assertRaises(diag.DiagnosticError) as error:
+                reader.ingest(self.args)
+            self.assertEqual(resumed.sleeps, [1])
+            self.assertEqual(self.manifest()['state'], 'waiting-file')
+            self.assertEqual(error.exception.query_details['current_remote_state'], 'waiting-file')
+            self.assert_category('UPLOAD_RECONCILIATION_REQUIRED')
+            self.args.recover = False
+            with self.assertRaisesRegex(diag.DiagnosticError, '--recover'):
+                reader.ingest(self.args)
+            self.args.recover = True
+            with self.assertRaises(diag.DiagnosticError) as error:
+                reader.ingest(self.args)
+            self.assertEqual(error.exception.category, 'UPLOAD_RECONCILIATION_REQUIRED')
+            self.assertEqual(reader.ingest(self.args)['state'], 'done')
+        self.assertEqual(resumed.sleeps, [1])
+        self.assertEqual(self.manifest()['upload_acknowledged_at'], first.wall)
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['POST'] + ['GET'] * 5)
+        upload.assert_called_once()
+
+    def test_persistent_waiting_file_has_bounded_grace(self):
+        req, upload = self.request([self.post()] + [self.poll('waiting-file')] * 10)
+        self.args.wait = 45
+        clock = PollClock()
+        with patch.object(reader, 'time', clock), self.assertRaises(diag.DiagnosticError) as error:
+            reader.ingest(self.args)
+        self.assertEqual(error.exception.category, 'UPLOAD_RECONCILIATION_REQUIRED')
+        self.assertEqual(clock.elapsed, reader.WAITING_FILE_GRACE_SECONDS)
+        self.assertEqual(self.manifest()['state'], 'waiting-file')
+        self.assertEqual(self.manifest()['batch_id'], 'batch-1')
+        self.assertEqual([c.args[0] for c in req.call_args_list],
+                         ['POST'] + ['GET'] * (1 + len(clock.sleeps)))
+        upload.assert_called_once()
+        reader.requests.get.assert_not_called()
+
+    def test_failed_at_grace_deadline_reports_remote_failure(self):
+        req, upload = self.request([self.post()] + [self.poll('waiting-file')] * 3
+                                   + [self.poll('failed', err_code='E_TEST')])
+        self.args.wait = reader.WAITING_FILE_GRACE_SECONDS
+        clock = PollClock()
+        with patch.object(reader, 'time', clock), self.assertRaises(diag.DiagnosticError) as error:
+            reader.ingest(self.args)
+        self.assertEqual(clock.elapsed, self.args.wait)
+        self.assertEqual(error.exception.category, 'TASK_FAILED')
+        self.assertEqual(self.manifest()['remote_error']['err_code'], 'E_TEST')
+        self.assertEqual(self.manifest()['state'], 'failed')
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['POST'] + ['GET'] * 4)
+        upload.assert_called_once()
+
+    def test_query_error_in_grace_preserves_observation_and_batch(self):
+        req, upload = self.request([self.post(), self.poll('waiting-file'), Response(503), self.poll()])
+        self.args.wait = 45
+        clock = PollClock()
+        with patch.object(reader, 'time', clock):
+            with self.assertRaises(diag.DiagnosticError) as error:
+                reader.ingest(self.args)
+            self.assertEqual(error.exception.category, 'API_SERVER_ERROR')
+            self.assertIsNone(error.exception.query_details['current_remote_state'])
+            self.assertEqual(error.exception.query_details['last_known_remote_state'], 'waiting-file')
+            self.assertEqual(self.manifest()['state'], 'submitted')
+            self.assertEqual(reader.ingest(self.args)['state'], 'done')
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['POST', 'GET', 'GET', 'GET'])
+        upload.assert_called_once()
+
+    def test_unconfirmed_upload_waiting_file_requires_manual_reconciliation(self):
+        req, upload = self.request([self.post(), self.poll('waiting-file')],
+                                   put=reader.requests.Timeout(SIGNED))
+        with self.assertRaises(reader.requests.Timeout):
+            reader.ingest(self.args)
+        self.assertNotIn('upload_acknowledged_at', self.manifest())
+        self.args.recover = True
+        self.args.wait = 45
+        clock = PollClock()
+        with patch.object(reader, 'time', clock), self.assertRaises(diag.DiagnosticError):
+            reader.ingest(self.args)
         self.assert_category('UPLOAD_RECONCILIATION_REQUIRED')
-        self.assertEqual(self.manifest()['state'],'waiting-file')
-        self.args.recover=True
-        with self.assertRaises(diag.DiagnosticError):reader.ingest(self.args)
-        self.assertEqual(upload.call_count,1)
-        self.assertEqual([c.args[0] for c in req.call_args_list],['POST','GET','GET'])
+        self.assertEqual(self.manifest()['state'], 'waiting-file')
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['POST', 'GET'])
+        upload.assert_called_once()
+
+    def test_legacy_waiting_file_recovery_never_infers_acknowledgement(self):
+        key, req, upload = self.pending_cache()
+        m = self.manifest()
+        m.pop('upload_acknowledged_at', None)
+        m.update(state='waiting-file', remote_state='waiting-file')
+        reader.save(self.folder()/'manifest.json', m)
+        req.side_effect = [self.poll('waiting-file'), self.poll()]
+        self.args.wait = 45
+        self.args.recover = True
+        clock = PollClock()
+        with patch.object(reader, 'time', clock):
+            with self.assertRaises(diag.DiagnosticError):
+                reader.ingest(self.args)
+            self.assert_category('UPLOAD_RECONCILIATION_REQUIRED')
+            self.assertEqual(reader.ingest(self.args)['cache_id'], key)
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['GET', 'GET'])
+        upload.assert_not_called()
+
+    def test_status_waiting_file_is_one_get_and_preserves_upload_time(self):
+        key, req, upload = self.pending_cache()
+        before = self.manifest()['upload_acknowledged_at']
+        req.side_effect = [self.poll('waiting-file')]
+        result = reader.query_status(self.args.cache_root, key)
+        self.assertEqual(result['current_remote_state'], 'waiting-file')
+        self.assertEqual(result['local_state'], 'submitted')
+        self.assertEqual(self.manifest()['upload_acknowledged_at'], before)
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['GET'])
+        upload.assert_not_called()
+        reader.requests.get.assert_not_called()
+
+    def test_recover_with_changed_pdf_or_parameters_cannot_create_batch(self):
+        key, req, upload = self.pending_cache()
+        self.args.recover = True
+        with patch.object(reader, 'get_token', return_value=TOKEN) as token:
+            self.args.ocr = True
+            with self.assertRaises(diag.DiagnosticError) as changed_parameters:
+                reader.ingest(self.args)
+            self.assertEqual(changed_parameters.exception.category, 'RECOVERY_BATCH_MISSING')
+            self.args.ocr = False
+            self.pdf.write_bytes(b'%PDF-1.4\nchanged')
+            with self.assertRaises(diag.DiagnosticError) as changed_source:
+                reader.ingest(self.args)
+            self.assertEqual(changed_source.exception.category, 'RECOVERY_BATCH_MISSING')
+            token.assert_not_called()
+        self.assertEqual([p.name for p in (self.base/'cache/documents').iterdir()], [key])
+        req.assert_not_called()
+        upload.assert_not_called()
+
+    def test_recover_on_prepared_cache_never_submits(self):
+        with patch.object(reader, 'get_token', return_value=''), self.assertRaises(diag.DiagnosticError):
+            reader.ingest(self.args)
+        self.args.recover = True
+        with patch.object(reader, 'get_token', return_value=TOKEN) as token, patch.object(reader, 'api') as api, \
+                patch.object(reader.requests, 'put') as upload, self.assertRaises(diag.DiagnosticError) as error:
+            reader.ingest(self.args)
+        self.assertEqual(error.exception.category, 'AMBIGUOUS_SUBMISSION')
+        token.assert_not_called()
+        api.assert_not_called()
+        upload.assert_not_called()
+        self.assertEqual(self.manifest()['state'], 'prepared')
 
     def test_remote_error_missing_code_and_redaction(self):
         text='parsing failed, please try again later; Bearer '+TOKEN+' '+SIGNED+' token=OTHER-SECRET'

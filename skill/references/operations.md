@@ -20,9 +20,15 @@ The manifest records `source_kind`, `local_source` for local inputs, and `origin
 
 The 2026-09-30 official example ZIP contained an origin PDF with different bytes from the uploaded PDF. The 2026-10-02 offline replay therefore correctly preserved source.pdf. Do not promise deduplication for every MinerU result.
 
-Use `--wait 45` for bounded polling. Repeating the command resumes a saved batch. A crashed process can leave a lock: inspect its PID and confirm it is no longer active before removing only that lock. Do not remove locks belonging to active processes.
+## Polling and recovery
 
-API POST is deliberately not blindly retried. If submission was accepted but its response lost, state is submission_unknown: reconcile with MinerU's account dashboard before resetting. If a batch ID exists but upload acknowledgement was lost, use --recover to query that batch; do not upload a second document automatically. If it remains waiting-file, the upload needs manual reconciliation. Failed tasks are retained; use offline `--archive-failed <cache_id>`, then explicitly link the next attempt with `--retry-from <archive-name>`. See [diagnostics and recovery](diagnostics.md) for JSONL locations, error categories, redaction and ZIP recovery. Never describe a failed task as done.
+The default polling budget is `--wait 45`. Use `--wait 0` for one poll. For up to 15 seconds after a successful PUT, the reader tolerates `waiting-file` and polls the same batch within this budget. If the budget expires first, `state=pending` can coexist with `current_remote_state=waiting-file`. Repeat the command with the same PDF bytes, parsing parameters and cache root to resume. Resuming preserves the original upload time. For a single status query without fetching the PDF or results, use `--status <cache_id>`.
+
+If the service might have accepted a submission but the response was lost, reconcile `submission_unknown` without a batch ID through the account dashboard. If upload acknowledgement was lost or `waiting-file` persists beyond the grace period, check the saved batch with `--recover`. It never repeats POST or PUT and cannot start a new batch on a cache miss. A source URL is still downloaded to identify the input. Use a verified copy of the same PDF if the link is unavailable or has changed.
+
+Failed tasks are retained. Use offline `--archive-failed <cache_id>`, then explicitly link the next attempt with `--retry-from <archive-name>`. See [diagnostics and recovery](diagnostics.md) for JSONL locations, error categories, redaction and ZIP recovery. Never describe a failed task as done. If a crash leaves a lock, check its PID and confirm the process is no longer active before removing only that lock.
+
+## Limits and project export
 
 The API currently documents a 200 MB / 200 page per-file limit. The helper checks byte size and PDF signature; server validates page limits. Oversize-page PDFs require an explicitly planned split with original-page mapping; do not silently truncate. API documentation checked 2026-09-30: https://mineru.net/apiManage/docs . Local-file flow: POST /api/v4/file-urls/batch, PUT signed upload URL without bearer token, GET /api/v4/extract-results/batch/{batch_id}, download ZIP without bearer token. Documentation disagrees on batch count (overview 200 vs detailed 50); helper submits one PDF per batch.
 
